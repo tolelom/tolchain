@@ -38,88 +38,110 @@ func main() {
 	output := flag.String("output", "backup.json", "Output file path")
 	flag.Parse()
 
-	db, err := leveldb.OpenFile(*dataDir, &opt.Options{ReadOnly: true})
+	b, err := export(*dataDir, *output)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to open database: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to %v\n", err)
 		os.Exit(1)
+	}
+	b.printSummary(*output)
+}
+
+func export(dataDir, output string) (*backup, error) {
+	db, err := leveldb.OpenFile(dataDir, &opt.Options{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
 	}
 	defer func() { _ = db.Close() }()
 
-	b := backup{}
-
-	if tipVal, err := db.Get([]byte(storage.ChainTipKey), nil); err == nil {
-		b.ChainTip = string(tipVal)
-	}
-
-	if b.ChainTip != "" {
-		if blockData, err := db.Get([]byte(storage.BlockKeyPrefix+b.ChainTip), nil); err == nil {
-			var block struct {
-				Hash   string `json:"hash"`
-				Header struct {
-					Height int64 `json:"height"`
-				} `json:"header"`
-			}
-			if json.Unmarshal(blockData, &block) == nil {
-				b.BlockHeight = block.Header.Height
-				b.BlockHash = block.Hash
-			}
-		}
-	}
-
-	for _, prefix := range storage.StatePrefixes() {
-		iter := db.NewIterator(util.BytesPrefix([]byte(prefix)), nil)
-		for iter.Next() {
-			key := string(iter.Key())
-			val := make([]byte, len(iter.Value()))
-			copy(val, iter.Value())
-
-			var entry stateEntry
-			entry.Key = key
-			if json.Valid(val) {
-				entry.Value = json.RawMessage(val)
-			} else {
-				hexStr := fmt.Sprintf("%q", hex.EncodeToString(val))
-				entry.Value = json.RawMessage(hexStr)
-			}
-			b.State = append(b.State, entry)
-		}
-		iter.Release()
-		if err := iter.Error(); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: iterator error for prefix %q: %v\n", prefix, err)
-		}
-	}
-
-	countPrefix := func(prefix string) int {
-		count := 0
-		iter := db.NewIterator(util.BytesPrefix([]byte(prefix)), nil)
-		for iter.Next() {
-			count++
-		}
-		iter.Release()
-		return count
-	}
-
-	b.Blocks = countPrefix(storage.BlockKeyPrefix)
-	b.Indexes = countPrefix("idx:")
-
+	b := readBackup(db)
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to marshal backup: %v\n", err)
-		os.Exit(1)
+		return nil, fmt.Errorf("marshal backup: %w", err)
 	}
-
 	// 0600: the export holds every account's state.
-	if err := os.WriteFile(*output, data, 0600); err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to write output: %v\n", err)
-		os.Exit(1)
+	if err := os.WriteFile(output, data, 0600); err != nil {
+		return nil, fmt.Errorf("write output: %w", err)
 	}
+	return b, nil
+}
 
+func readBackup(db *leveldb.DB) *backup {
+	b := &backup{
+		Blocks:  countKeys(db, storage.BlockKeyPrefix),
+		Indexes: countKeys(db, "idx:"),
+	}
+	b.readTip(db)
+	for _, prefix := range storage.StatePrefixes() {
+		entries, err := readEntries(db, prefix)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: iterator error for prefix %q: %v\n", prefix, err)
+		}
+		b.State = append(b.State, entries...)
+	}
+	return b
+}
+
+// readTip leaves the block fields empty when the tip or its block is missing.
+func (b *backup) readTip(db *leveldb.DB) {
+	tip, err := db.Get([]byte(storage.ChainTipKey), nil)
+	if err != nil || len(tip) == 0 {
+		return
+	}
+	b.ChainTip = string(tip)
+
+	data, err := db.Get([]byte(storage.BlockKeyPrefix+b.ChainTip), nil)
+	if err != nil {
+		return
+	}
+	var block struct {
+		Hash   string `json:"hash"`
+		Header struct {
+			Height int64 `json:"height"`
+		} `json:"header"`
+	}
+	if json.Unmarshal(data, &block) == nil {
+		b.BlockHeight = block.Header.Height
+		b.BlockHash = block.Hash
+	}
+}
+
+func readEntries(db *leveldb.DB, prefix string) ([]stateEntry, error) {
+	iter := db.NewIterator(util.BytesPrefix([]byte(prefix)), nil)
+	defer iter.Release()
+
+	var entries []stateEntry
+	for iter.Next() {
+		entries = append(entries, stateEntry{Key: string(iter.Key()), Value: jsonValue(iter.Value())})
+	}
+	return entries, iter.Error()
+}
+
+// jsonValue copies value, which the iterator reuses. Values that are not JSON
+// become a hex string.
+func jsonValue(value []byte) json.RawMessage {
+	if json.Valid(value) {
+		return append(json.RawMessage(nil), value...)
+	}
+	return json.RawMessage(fmt.Sprintf("%q", hex.EncodeToString(value)))
+}
+
+func countKeys(db *leveldb.DB, prefix string) int {
+	iter := db.NewIterator(util.BytesPrefix([]byte(prefix)), nil)
+	defer iter.Release()
+
+	count := 0
+	for iter.Next() {
+		count++
+	}
+	return count
+}
+
+func (b *backup) printSummary(output string) {
 	fmt.Printf("Backup complete:\n")
 	fmt.Printf("  Block height: %d\n", b.BlockHeight)
 	fmt.Printf("  Block hash:   %s\n", b.BlockHash)
 	fmt.Printf("  State entries: %d\n", len(b.State))
 	fmt.Printf("  Blocks: %d\n", b.Blocks)
 	fmt.Printf("  Index entries: %d\n", b.Indexes)
-	fmt.Printf("  Output: %s\n", *output)
-
+	fmt.Printf("  Output: %s\n", output)
 }
