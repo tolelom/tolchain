@@ -37,20 +37,24 @@ func GenerateAll(dir, nodeID string, opts *Options) error {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca, err := issue(caTemplate(), nil)
 	if err != nil {
-		return fmt.Errorf("generate CA key: %w", err)
+		return fmt.Errorf("CA: %w", err)
 	}
-
-	caSerial, err := randomSerial()
-	if err != nil {
+	if err := ca.write(dir, "ca"); err != nil {
 		return err
 	}
 
-	caTemplate := &x509.Certificate{
-		SerialNumber:          caSerial,
+	node, err := issue(nodeTemplate(nodeID, opts), ca)
+	if err != nil {
+		return fmt.Errorf("node: %w", err)
+	}
+	return node.write(dir, nodeID)
+}
+
+func caTemplate() *x509.Certificate {
+	return &x509.Certificate{
 		Subject:               pkix.Name{CommonName: "TOL Chain CA"},
-		NotBefore:             time.Now().Add(certNotBeforeOffset),
 		NotAfter:              time.Now().Add(caValidityDuration),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		IsCA:                  true,
@@ -58,37 +62,9 @@ func GenerateAll(dir, nodeID string, opts *Options) error {
 		MaxPathLen:            0,
 		MaxPathLenZero:        true,
 	}
+}
 
-	caCertDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
-	if err != nil {
-		return fmt.Errorf("create CA cert: %w", err)
-	}
-	caCert, err := x509.ParseCertificate(caCertDER)
-	if err != nil {
-		return fmt.Errorf("parse CA cert: %w", err)
-	}
-
-	if err := writePEM(filepath.Join(dir, "ca.crt"), "CERTIFICATE", caCertDER); err != nil {
-		return err
-	}
-	caKeyDER, err := x509.MarshalECPrivateKey(caKey)
-	if err != nil {
-		return err
-	}
-	if err := writePEM(filepath.Join(dir, "ca.key"), "EC PRIVATE KEY", caKeyDER); err != nil {
-		return err
-	}
-
-	nodeKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return fmt.Errorf("generate node key: %w", err)
-	}
-
-	nodeSerial, err := randomSerial()
-	if err != nil {
-		return err
-	}
-
+func nodeTemplate(nodeID string, opts *Options) *x509.Certificate {
 	ips := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
 	dns := []string{"localhost", nodeID}
 	if opts != nil {
@@ -96,34 +72,57 @@ func GenerateAll(dir, nodeID string, opts *Options) error {
 		dns = append(dns, opts.ExtraDNS...)
 	}
 
-	nodeTemplate := &x509.Certificate{
-		SerialNumber: nodeSerial,
-		Subject:      pkix.Name{CommonName: nodeID},
-		NotBefore:    time.Now().Add(certNotBeforeOffset),
-		NotAfter:     time.Now().Add(nodeValidityDuration),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		IPAddresses:  ips,
-		DNSNames:     dns,
+	return &x509.Certificate{
+		Subject:     pkix.Name{CommonName: nodeID},
+		NotAfter:    time.Now().Add(nodeValidityDuration),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		IPAddresses: ips,
+		DNSNames:    dns,
 	}
+}
 
-	nodeCertDER, err := x509.CreateCertificate(rand.Reader, nodeTemplate, caCert, &nodeKey.PublicKey, caKey)
+type keyPair struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}
+
+// issue creates a key and its certificate, signed by issuer or, when issuer
+// is nil, by the new key itself.
+func issue(template *x509.Certificate, issuer *keyPair) (*keyPair, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return fmt.Errorf("create node cert: %w", err)
+		return nil, fmt.Errorf("generate key: %w", err)
+	}
+	template.SerialNumber, err = randomSerial()
+	if err != nil {
+		return nil, err
+	}
+	template.NotBefore = time.Now().Add(certNotBeforeOffset)
+	if issuer == nil {
+		issuer = &keyPair{cert: template, key: key}
 	}
 
-	if err := writePEM(filepath.Join(dir, nodeID+".crt"), "CERTIFICATE", nodeCertDER); err != nil {
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer.cert, &key.PublicKey, issuer.key)
+	if err != nil {
+		return nil, fmt.Errorf("create certificate: %w", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, fmt.Errorf("parse certificate: %w", err)
+	}
+	return &keyPair{cert: cert, key: key}, nil
+}
+
+func (p *keyPair) write(dir, name string) error {
+	if err := writePEM(filepath.Join(dir, name+".crt"), "CERTIFICATE", p.cert.Raw); err != nil {
 		return err
 	}
-	nodeKeyDER, err := x509.MarshalECPrivateKey(nodeKey)
+	keyDER, err := x509.MarshalECPrivateKey(p.key)
 	if err != nil {
 		return err
 	}
-	if err := writePEM(filepath.Join(dir, nodeID+".key"), "EC PRIVATE KEY", nodeKeyDER); err != nil {
-		return err
-	}
-
-	return nil
+	return writePEM(filepath.Join(dir, name+".key"), "EC PRIVATE KEY", keyDER)
 }
 
 func randomSerial() (*big.Int, error) {
